@@ -722,6 +722,9 @@ errors otherwise) as their point cloud counterparts.
 #### Accumulating Point Clouds
 
 On receiving every `provizio_radar_point_cloud` accumulate it in your `provizio_accumulated_radar_point_cloud`s buffer.
+Point clouds are to be accumulated in the order they're received in, i.e. of increasing `frame_index`, except when the
+radar's frame index overflows or restarts (see [Receiving Point Clouds](#receiving-point-clouds)), which resets the
+accumulation.
 
 ```C
 provizio_radar_point_cloud *point_cloud = received_point_cloud; // F.e. in your provizio_radar_point_cloud_callback

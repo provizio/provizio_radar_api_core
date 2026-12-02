@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "provizio/radar_api/radar_points_accumulation.h"
+#include "provizio/radar_api/common.h"
 
 #include <assert.h>
 #include <linmath.h>
@@ -26,6 +27,44 @@ enum
 static uint8_t provizio_accumulated_radar_point_cloud_valid(const provizio_accumulated_radar_point_cloud *point_cloud)
 {
     return provizio_quaternion_is_valid_rotation(&point_cloud->fix_when_received.orientation);
+}
+
+static int provizio_is_accumulation_frame_index_restart(
+    const provizio_accumulated_radar_point_cloud *accumulated_point_clouds, const size_t num_accumulated_point_clouds,
+    const provizio_radar_point_cloud *latest_point_cloud, const provizio_radar_point_cloud *point_cloud)
+{
+    // Expected to be called for point clouds not newer than the latest accumulated one only
+    assert(point_cloud->frame_index <= latest_point_cloud->frame_index);
+
+    // Point clouds are received in the order of their frame indices, unless the radar restarts its frame index (see
+    // PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD), so the same rules tell such a restart apart from an older
+    // point cloud accumulated after a newer one: a later timestamp despite a lower frame index, or a frame index drop
+    // exceeding the threshold.
+    int restart = ((latest_point_cloud->frame_index - point_cloud->frame_index >
+                    PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD) ||
+                   (point_cloud->timestamp > latest_point_cloud->timestamp))
+                      ? 1
+                      : 0;
+
+    // Or a different timestamp despite the same frame index as any point cloud accumulated so far, not just the latest
+    // one, as all packets of a frame carry the same timestamp: such a point cloud is another frame reusing the frame
+    // index, i.e. it follows a restart (also when the radar's clock was reset with it). E.g. on a restart, reception
+    // returns the incomplete point clouds received before it, and when the radar's clock was reset with it, the first
+    // point cloud following it may be the one whose frame index reached one of theirs, so a lower frame index and an
+    // older timestamp than the latest one's.
+#pragma unroll(5)
+    for (size_t i = 0; i < num_accumulated_point_clouds; ++i)
+    {
+        const provizio_accumulated_radar_point_cloud *accumulated_point_cloud = &accumulated_point_clouds[i];
+        if (provizio_accumulated_radar_point_cloud_valid(accumulated_point_cloud) &&
+            accumulated_point_cloud->point_cloud.frame_index == point_cloud->frame_index &&
+            accumulated_point_cloud->point_cloud.timestamp != point_cloud->timestamp)
+        {
+            restart = 1;
+        }
+    }
+
+    return restart;
 }
 
 static void provizio_transform_radar_point(const provizio_radar_point *point, const provizio_enu_fix *fix_when_received,
@@ -192,9 +231,27 @@ provizio_accumulated_radar_point_cloud_iterator provizio_accumulate_radar_point_
     {
         const uint32_t small_frame_index_cap = 0x0000ffff;
         const uint32_t large_frame_index_threshold = 0xffff0000;
+        const provizio_radar_point_cloud *latest_point_cloud =
+            &accumulated_point_clouds[iterator.point_cloud_index].point_cloud;
 
-        if (point_cloud->frame_index >= small_frame_index_cap ||
-            accumulated_point_clouds[iterator.point_cloud_index].point_cloud.frame_index <= large_frame_index_threshold)
+        if (point_cloud->frame_index < small_frame_index_cap &&
+            latest_point_cloud->frame_index > large_frame_index_threshold)
+        {
+            // A very special case: frame indices seem to have exceeded the 0xffffffff and have been reset. Let's reset
+            // accumulation to avoid complicated state-related issues.
+            provizio_warning(
+                "provizio_accumulate_radar_point_cloud: frame indices overflow detected - resetting accumulation");
+        }
+        else if (provizio_is_accumulation_frame_index_restart(accumulated_point_clouds, num_accumulated_point_clouds,
+                                                              latest_point_cloud, point_cloud))
+        {
+            // Some radars restart their frame index (from 0) whenever they start or switch range mode. The point clouds
+            // accumulated before the restart can't be iterated along with the ones following it, as iteration relies on
+            // frame indices, so the same way as on frame indices overflow, the accumulation is reset.
+            provizio_warning(
+                "provizio_accumulate_radar_point_cloud: frame index restart detected - resetting accumulation");
+        }
+        else
         {
             provizio_error(
                 "provizio_accumulate_radar_point_cloud: Can't accumulate an older point cloud after a newer one");
@@ -203,10 +260,6 @@ provizio_accumulated_radar_point_cloud_iterator provizio_accumulate_radar_point_
             return iterator;
         }
 
-        // A very special case: frame indices seem to have exceeded the 0xffffffff and have been reset. Let's reset
-        // accumulation to avoid complicated state-related issues.
-        provizio_warning(
-            "provizio_accumulate_radar_point_cloud: frame indices overflow detected - resetting accumulation");
         provizio_accumulated_radar_point_clouds_init(accumulated_point_clouds, num_accumulated_point_clouds);
         no_latest = 1;
         iterator.point_cloud_index = 0;

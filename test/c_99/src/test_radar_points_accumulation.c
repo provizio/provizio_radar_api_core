@@ -1119,6 +1119,178 @@ static void test_accumulate_radar_point_cloud_overflow(void)
     free(accumulated_point_clouds);
 }
 
+// Accumulates point_cloud as a single-point one of frame_index and timestamp, returning the number of point clouds
+// accumulated after that
+static size_t test_accumulate_restart_point_cloud(provizio_radar_point_cloud *point_cloud,
+                                                  provizio_accumulated_radar_point_cloud *accumulated_point_clouds,
+                                                  const size_t num_accumulated_point_clouds, const uint32_t frame_index,
+                                                  const uint64_t timestamp)
+{
+    memset(point_cloud, 0, sizeof(provizio_radar_point_cloud));
+    point_cloud->frame_index = frame_index;
+    point_cloud->timestamp = timestamp;
+    point_cloud->num_points_received = point_cloud->num_points_expected = 1;
+
+    provizio_enu_fix fix_when_received;
+    memset(&fix_when_received, 0, sizeof(fix_when_received));
+    provizio_quaternion_set_identity(&fix_when_received.orientation);
+
+    provizio_accumulate_radar_point_cloud(point_cloud, &fix_when_received, accumulated_point_clouds,
+                                          num_accumulated_point_clouds, NULL, NULL);
+    return provizio_accumulated_radar_point_clouds_count(accumulated_point_clouds, num_accumulated_point_clouds);
+}
+
+static void test_accumulate_radar_point_cloud_frame_index_restart(void)
+{
+    enum
+    {
+        num_accumulated_point_clouds = 4
+    };
+    const char *const restart_warning =
+        "provizio_accumulate_radar_point_cloud: frame index restart detected - resetting accumulation";
+    const char *const older_error =
+        "provizio_accumulate_radar_point_cloud: Can't accumulate an older point cloud after a newer one";
+    const uint32_t frame_index = PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD + 100;
+    const uint64_t timestamp = 1000;
+
+    provizio_accumulated_radar_point_cloud *accumulated_point_clouds = (provizio_accumulated_radar_point_cloud *)malloc(
+        num_accumulated_point_clouds * sizeof(provizio_accumulated_radar_point_cloud));
+    provizio_accumulated_radar_point_clouds_init(accumulated_point_clouds, (size_t)num_accumulated_point_clouds);
+    // provizio_radar_point_cloud is large, so it's not to be kept on the stack
+    provizio_radar_point_cloud *point_cloud = (provizio_radar_point_cloud *)malloc(sizeof(provizio_radar_point_cloud));
+    provizio_set_on_warning(&test_provizio_on_warning);
+    provizio_set_on_error(&test_provizio_on_error);
+    provizio_test_warning[0] = '\0';
+    provizio_test_error[0] = '\0';
+
+    TEST_ASSERT_EQUAL_size_t(1,
+                             test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                 num_accumulated_point_clouds, frame_index, timestamp));
+    TEST_ASSERT_EQUAL_size_t(2, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, frame_index + 1,
+                                                                    timestamp + 1));
+
+    // An older point cloud (both its frame index and timestamp are older, and not by too much) is still an error
+    TEST_ASSERT_EQUAL_size_t(2,
+                             test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                 num_accumulated_point_clouds, frame_index, timestamp));
+    TEST_ASSERT_EQUAL_STRING(older_error, provizio_test_error);
+    provizio_test_error[0] = '\0';
+
+    // So is accumulating the latest point cloud once again
+    TEST_ASSERT_EQUAL_size_t(2, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, frame_index + 1,
+                                                                    timestamp + 1));
+    TEST_ASSERT_EQUAL_STRING(older_error, provizio_test_error);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // A lower frame index, but a later timestamp: a restart, so the accumulation gets reset
+    TEST_ASSERT_EQUAL_size_t(1, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, 0, timestamp + 2));
+    TEST_ASSERT_EQUAL_STRING(restart_warning, provizio_test_warning);
+    provizio_test_warning[0] = '\0';
+    TEST_ASSERT_EQUAL_size_t(2, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, 1, timestamp + 3));
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // The same frame index, but a later timestamp: another restart
+    TEST_ASSERT_EQUAL_size_t(1, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, 1, timestamp + 4));
+    TEST_ASSERT_EQUAL_STRING(restart_warning, provizio_test_warning);
+    provizio_test_warning[0] = '\0';
+
+    // The same frame index, but an older timestamp, i.e. the radar's clock was reset as well: another restart
+    TEST_ASSERT_EQUAL_size_t(1, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, 1, 1));
+    TEST_ASSERT_EQUAL_STRING(restart_warning, provizio_test_warning);
+    provizio_test_warning[0] = '\0';
+
+    // A radar restarting its clock along with its frame index (to a different one): only a frame index drop exceeding
+    // the threshold tells it's a restart
+    TEST_ASSERT_EQUAL_size_t(2, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                                    num_accumulated_point_clouds, frame_index,
+                                                                    timestamp + 5));
+    provizio_test_error[0] = '\0';
+    TEST_ASSERT_EQUAL_size_t(
+        2, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds, num_accumulated_point_clouds,
+                                               frame_index - PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD, 1));
+    TEST_ASSERT_EQUAL_STRING(older_error, provizio_test_error);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+    TEST_ASSERT_EQUAL_size_t(
+        1, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds, num_accumulated_point_clouds,
+                                               frame_index - PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD - 1, 1));
+    TEST_ASSERT_EQUAL_STRING(restart_warning, provizio_test_warning);
+
+    provizio_set_on_error(NULL);
+    provizio_set_on_warning(NULL);
+    free(point_cloud);
+    free(accumulated_point_clouds);
+}
+
+static void test_accumulate_radar_point_cloud_frame_index_restart_clock_reset_few_frames(void)
+{
+    // The sequence of point clouds reception returns when a radar restarts its clock along with its frame index after
+    // just a few frames (see test_provizio_handle_radar_point_cloud_packet_frame_index_restart_clock_reset_few_frames):
+    // frames 4, 5 and 6, then (once the frame index after the restart reaches 5) frames 5 and 6 following the restart.
+    // The first of the latter has a lower frame index and an older timestamp than the latest accumulated one, but it
+    // reuses the frame index of an accumulated one with a different timestamp, so it's a restart.
+    enum
+    {
+        num_accumulated_point_clouds = 8
+    };
+    const char *const restart_warning =
+        "provizio_accumulate_radar_point_cloud: frame index restart detected - resetting accumulation";
+    const char *const older_error =
+        "provizio_accumulate_radar_point_cloud: Can't accumulate an older point cloud after a newer one";
+    const uint64_t timestamp_before_restart = 1700000000000000000ULL;
+    const uint64_t timestamp_after_restart = 1000000000ULL;
+    const uint64_t frame_period = 50000000ULL;
+    const uint32_t frame_indices[3] = {4, 5, 6}; // The last 2 being returned incomplete before the restart
+
+    provizio_accumulated_radar_point_cloud *accumulated_point_clouds = (provizio_accumulated_radar_point_cloud *)malloc(
+        num_accumulated_point_clouds * sizeof(provizio_accumulated_radar_point_cloud));
+    provizio_accumulated_radar_point_clouds_init(accumulated_point_clouds, (size_t)num_accumulated_point_clouds);
+    // provizio_radar_point_cloud is large, so it's not to be kept on the stack
+    provizio_radar_point_cloud *point_cloud = (provizio_radar_point_cloud *)malloc(sizeof(provizio_radar_point_cloud));
+    provizio_set_on_warning(&test_provizio_on_warning);
+    provizio_set_on_error(&test_provizio_on_error);
+    provizio_test_warning[0] = '\0';
+    provizio_test_error[0] = '\0';
+
+    for (size_t i = 0; i < 3; ++i)
+    {
+        TEST_ASSERT_EQUAL_size_t(
+            i + 1, test_accumulate_restart_point_cloud(point_cloud, accumulated_point_clouds,
+                                                       num_accumulated_point_clouds, frame_indices[i],
+                                                       timestamp_before_restart + (frame_indices[i] * frame_period)));
+    }
+
+    // An older point cloud accumulated once again (i.e. with the same timestamp) is still an error
+    TEST_ASSERT_EQUAL_size_t(3, test_accumulate_restart_point_cloud(
+                                    point_cloud, accumulated_point_clouds, num_accumulated_point_clouds,
+                                    frame_indices[1], timestamp_before_restart + (frame_indices[1] * frame_period)));
+    TEST_ASSERT_EQUAL_STRING(older_error, provizio_test_error);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // The first frame following the restart, with the same frame index as the incomplete frame 5
+    TEST_ASSERT_EQUAL_size_t(1, test_accumulate_restart_point_cloud(
+                                    point_cloud, accumulated_point_clouds, num_accumulated_point_clouds,
+                                    frame_indices[1], timestamp_after_restart + (frame_indices[1] * frame_period)));
+    TEST_ASSERT_EQUAL_STRING(restart_warning, provizio_test_warning);
+    provizio_test_warning[0] = '\0';
+
+    // The next one is accumulated as usual
+    TEST_ASSERT_EQUAL_size_t(2, test_accumulate_restart_point_cloud(
+                                    point_cloud, accumulated_point_clouds, num_accumulated_point_clouds,
+                                    frame_indices[2], timestamp_after_restart + (frame_indices[2] * frame_period)));
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    provizio_set_on_error(NULL);
+    provizio_set_on_warning(NULL);
+    free(point_cloud);
+    free(accumulated_point_clouds);
+}
+
 static void test_provizio_accumulate_radar_point_cloud_static(void)
 {
     const float default_signal_to_noise_ratio = 10.0F;
@@ -1454,6 +1626,8 @@ int provizio_run_test_points_accumulation(void)
     RUN_TEST(test_accumulate_radar_point_cloud_rotation_and_move_simple);
     RUN_TEST(test_accumulate_radar_point_cloud_rotation_and_move);
     RUN_TEST(test_accumulate_radar_point_cloud_overflow);
+    RUN_TEST(test_accumulate_radar_point_cloud_frame_index_restart);
+    RUN_TEST(test_accumulate_radar_point_cloud_frame_index_restart_clock_reset_few_frames);
     RUN_TEST(test_provizio_accumulate_radar_point_cloud_static);
     RUN_TEST(test_accumulate_radar_point_cloud_all_filtered_out);
     RUN_TEST(test_provizio_accumulated_radar_point_cloud_iterator_next_point_cloud_empty);
