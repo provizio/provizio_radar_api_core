@@ -1244,6 +1244,48 @@ static void test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow
     test_restart_finish(callback_data);
 }
 
+static void test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow_other_radar(void)
+{
+    // A packet of another radar is skipped, so it must neither reset the API state on frame indices overflow, nor get
+    // the context assigned to that radar
+    const uint32_t frame_index_before_overflow = 0xfffffffeU;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_index_before_overflow, test_restart_timestamp(0), 0));
+
+    provizio_radar_point_cloud_packet packet;
+    create_test_pointcloud_packet(&packet, 0, test_restart_timestamp(1), provizio_radar_position_rear_center,
+                                  provizio_radar_range_medium, provizio_test_restart_points_in_small_frame,
+                                  provizio_test_restart_points_in_small_frame);
+    TEST_ASSERT_EQUAL_INT32(PROVIZIO_E_SKIPPED,
+                            provizio_handle_radar_point_cloud_packet(
+                                &api_context, &packet, provizio_radar_point_cloud_packet_size(&packet.header)));
+    TEST_ASSERT_EQUAL_UINT16(provizio_test_restart_radar_position_id, api_context.radar_position_id);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // The incomplete point cloud is still being received, so its second half completes it
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_index_before_overflow, test_restart_timestamp(0), 2));
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_index_before_overflow,
+                                    test_restart_timestamp(0), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+
+    // While frame indices overflow of the radar itself still resets the API state, keeping the context assigned to it
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, 0, test_restart_timestamp(2), 3));
+    TEST_ASSERT_EQUAL_STRING(
+        "provizio_get_point_cloud_being_received: frame indices overflow detected - resetting API state",
+        provizio_test_warning);
+    TEST_ASSERT_EQUAL_UINT16(provizio_test_restart_radar_position_id, api_context.radar_position_id);
+    TEST_ASSERT_EQUAL_INT32(2, callback_data->called_times);
+    TEST_ASSERT_EQUAL_UINT32(0, callback_data->last_point_clouds[0].frame_index);
+
+    test_restart_finish(callback_data);
+}
+
 int provizio_run_test_radar_point_cloud(void)
 {
     memset(provizio_test_warning, 0, sizeof(provizio_test_warning));
@@ -1275,6 +1317,7 @@ int provizio_run_test_radar_point_cloud(void)
     RUN_TEST(test_provizio_handle_radar_point_cloud_packet_late_packet_between_frames_is_not_restart);
     RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_after_empty_frame);
     RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow_two_incomplete);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow_other_radar);
 
     return UNITY_END();
 }

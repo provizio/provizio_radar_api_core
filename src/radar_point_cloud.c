@@ -107,15 +107,6 @@ provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     const uint16_t radar_range = provizio_get_protocol_field_uint16_t(&packet_header->radar_range);
     const uint64_t timestamp = provizio_get_protocol_field_uint64_t(&packet_header->timestamp);
 
-    if (frame_index < small_frame_index_cap && context->impl.latest_frame > large_frame_index_threshold)
-    {
-        // A very special case: frame indices seem to have exceeded the 0xffffffff and have been reset. Let's reset the
-        // state of the API to avoid complicated state-related issues.
-        provizio_warning(
-            "provizio_get_point_cloud_being_received: frame indices overflow detected - resetting API state");
-        provizio_radar_point_cloud_api_context_init(context->callback, context->user_data, context);
-    }
-
     if (context->radar_position_id == provizio_radar_position_unknown)
     {
         provizio_radar_point_cloud_api_context_assign(context, radar_position_id);
@@ -123,6 +114,18 @@ provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     else if (context->radar_position_id != radar_position_id)
     {
         return NULL;
+    }
+
+    if (frame_index < small_frame_index_cap && context->impl.latest_frame > large_frame_index_threshold)
+    {
+        // A very special case: frame indices seem to have exceeded the 0xffffffff and have been reset. Let's reset the
+        // state of the API to avoid complicated state-related issues. It's only done for packets of the radar this
+        // context is assigned to (so packets of other radars, which are skipped, can't reset it), and the context
+        // stays assigned to it.
+        provizio_warning(
+            "provizio_get_point_cloud_being_received: frame indices overflow detected - resetting API state");
+        provizio_radar_point_cloud_api_context_init(context->callback, context->user_data, context);
+        provizio_radar_point_cloud_api_context_assign(context, radar_position_id);
     }
 
     if (frame_index <= context->impl.latest_frame &&
