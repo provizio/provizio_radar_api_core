@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,6 +107,10 @@ static const float provizio_test_entities_offset_step = 1.0F;
 static const uint8_t provizio_test_entities_first_entity_class = 1;
 static const uint8_t provizio_test_entities_first_entity_confidence = 50;
 static const uint8_t provizio_test_entities_first_entity_class_confidence = 60;
+
+// Bounds each receive of a packet just sent over loopback, where it's either delivered right away or lost, so a lost
+// packet fails the test quickly and clearly instead of hanging it until the ctest timeout
+static const uint64_t provizio_test_receive_timeout_ns = 10000000000ULL; // 10s
 
 static void test_provizio_on_error(const char *error)
 {
@@ -494,6 +499,20 @@ static void *test_stop_when_ordered_thread(void *thread_data)
     return NULL;
 }
 
+static int32_t test_receive_sent_packet(provizio_radar_api_connection *connection)
+{
+    const int32_t status = provizio_radar_api_receive_packet(connection);
+    if (status == PROVIZIO_E_TIMEOUT)
+    {
+        // LCOV_EXCL_START: Only happens if a packet sent over loopback got lost
+        (void)fprintf(stderr, "test_receive_sent_packet: a packet just sent over loopback hasn't been received within "
+                              "provizio_test_receive_timeout_ns\n");
+        // LCOV_EXCL_STOP
+    }
+
+    return status;
+}
+
 static int32_t test_receive_packet_on_packet_sent(const provizio_radar_point_cloud_packet *packet, void *user_data)
 {
     (void)packet;
@@ -501,7 +520,7 @@ static int32_t test_receive_packet_on_packet_sent(const provizio_radar_point_clo
     test_receive_packet_on_packet_sent_callback_data *data =
         (test_receive_packet_on_packet_sent_callback_data *)user_data;
 
-    return provizio_radar_api_receive_packet(data->connection);
+    return test_receive_sent_packet(data->connection);
 }
 
 static int32_t test_receive_entities_packet_on_packet_sent(const provizio_radar_entities_packet *packet,
@@ -512,7 +531,7 @@ static int32_t test_receive_entities_packet_on_packet_sent(const provizio_radar_
     test_receive_entities_packet_on_packet_sent_callback_data *data =
         (test_receive_entities_packet_on_packet_sent_callback_data *)user_data;
 
-    return provizio_radar_api_receive_packet(data->connection);
+    return test_receive_sent_packet(data->connection);
 }
 
 static void test_receives_single_radar_point_cloud_from_single_radar(void)
@@ -533,7 +552,8 @@ static void test_receives_single_radar_point_cloud_from_single_radar(void)
     provizio_radar_point_cloud_api_context api_context;
     provizio_radar_point_cloud_api_context_init(&test_provizio_radar_point_cloud_callback, callback_data, &api_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, &api_context, NULL, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    NULL, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -619,8 +639,8 @@ static void test_receives_single_radar_point_cloud_from_2_radars(void)
     provizio_radar_point_cloud_api_contexts_init(&test_provizio_radar_point_cloud_callback, callback_data, api_contexts,
                                                  num_contexts);
     provizio_radar_api_connection connection;
-    int32_t status =
-        provizio_open_radars_connection(port_number, 0, 0, api_contexts, num_contexts, NULL, 0, &connection);
+    int32_t status = provizio_open_radars_connection(port_number, provizio_test_receive_timeout_ns, 0, api_contexts,
+                                                     num_contexts, NULL, 0, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -710,7 +730,8 @@ static void test_receives_single_radar_entities_from_single_radar(void)
     provizio_radar_entities_api_context entities_context;
     provizio_radar_entities_api_context_init(&test_provizio_radar_entities_callback, callback_data, &entities_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, NULL, &entities_context, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, NULL,
+                                                    &entities_context, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT
 
@@ -785,8 +806,8 @@ static void test_receives_single_radar_entities_from_2_radars(void)
     provizio_radar_entities_api_contexts_init(&test_provizio_radar_entities_callback, callback_data, entities_contexts,
                                               num_radars);
     provizio_radar_api_connection connection;
-    int32_t status =
-        provizio_open_radars_connection(port_number, 0, 0, NULL, 0, entities_contexts, num_radars, &connection);
+    int32_t status = provizio_open_radars_connection(port_number, provizio_test_receive_timeout_ns, 0, NULL, 0,
+                                                     entities_contexts, num_radars, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT
 
@@ -847,7 +868,8 @@ static void test_receive_radar_point_cloud_frame_indices_overflow(void)
     provizio_radar_point_cloud_api_context api_context;
     provizio_radar_point_cloud_api_context_init(&test_provizio_radar_point_cloud_callback, callback_data, &api_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, &api_context, NULL, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    NULL, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -908,7 +930,8 @@ static void test_receive_radar_point_cloud_frame_position_ids_mismatch(void)
     provizio_radar_point_cloud_api_context api_context;
     provizio_radar_point_cloud_api_context_init(&test_provizio_radar_point_cloud_callback, callback_data, &api_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, &api_context, NULL, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    NULL, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -958,7 +981,8 @@ static void test_receive_radar_point_cloud_drop_obsolete_incomplete_frame(void)
     provizio_radar_point_cloud_api_context api_context;
     provizio_radar_point_cloud_api_context_init(&test_provizio_radar_point_cloud_callback, callback_data, &api_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, &api_context, NULL, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    NULL, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -1000,7 +1024,8 @@ static void test_receive_radar_point_cloud_too_many_points(void)
     provizio_radar_point_cloud_api_context api_context;
     provizio_radar_point_cloud_api_context_init(NULL, NULL, &api_context);
     provizio_radar_api_connection connection;
-    int32_t status = provizio_open_radar_connection(port_number, 0, 0, &api_context, NULL, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    NULL, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -1055,8 +1080,8 @@ static void test_receive_radar_point_cloud_not_enough_contexts(void)
     provizio_radar_point_cloud_api_contexts_init(&test_provizio_radar_point_cloud_callback, callback_data, api_contexts,
                                                  num_contexts);
     provizio_radar_api_connection connection;
-    int32_t status =
-        provizio_open_radars_connection(port_number, 0, 0, api_contexts, num_contexts, NULL, 0, &connection);
+    int32_t status = provizio_open_radars_connection(port_number, provizio_test_receive_timeout_ns, 0, api_contexts,
+                                                     num_contexts, NULL, 0, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
@@ -2078,8 +2103,8 @@ static void test_duplicated_packets(void)
     provizio_radar_entities_api_context entities_api_context;
     provizio_radar_entities_api_context_init(NULL, NULL, &entities_api_context);
     provizio_radar_api_connection connection;
-    int32_t status =
-        provizio_open_radar_connection(port_number, 0, 0, &api_context, &entities_api_context, &connection);
+    int32_t status = provizio_open_radar_connection(port_number, provizio_test_receive_timeout_ns, 0, &api_context,
+                                                    &entities_api_context, &connection);
     TEST_ASSERT_EQUAL_INT32(0, status);
     TEST_ASSERT_TRUE(provizio_socket_valid(connection.sock)); // NOLINT: clang-tidy doesn't like TEST_ASSERT_TRUE
 
