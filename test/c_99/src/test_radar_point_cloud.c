@@ -682,6 +682,568 @@ static void test_provizio_handle_possible_radars_point_cloud_packet_v1(void)
     free(callback_data);
 }
 
+// Frame index restart tests
+static const uint64_t provizio_test_restart_base_timestamp = 1700000000000000000ULL; // Nanoseconds since Unix Epoch
+static const uint64_t provizio_test_restart_frame_period = 50000000ULL;              // 50ms
+static const uint16_t provizio_test_restart_radar_position_id = provizio_radar_position_front_center;
+static const uint16_t provizio_test_restart_total_points = 120;
+static const uint16_t provizio_test_restart_points_in_packet = 60;
+static const uint16_t provizio_test_restart_points_in_small_frame = 10;
+static const float provizio_test_restart_marker_base = 1000.0F;
+
+static const char *const provizio_test_restart_warning =
+    "provizio_get_point_cloud_being_received: frame index restart detected - returning any incomplete point clouds "
+    "received before it";
+
+// Timestamp of a frame captured frame_number frames after the test started
+static uint64_t test_restart_timestamp(const uint32_t frame_number)
+{
+    return provizio_test_restart_base_timestamp + ((uint64_t)frame_number * provizio_test_restart_frame_period);
+}
+
+// Handles a single point cloud packet, made unique (by its first point) so it's never dropped as duplicated
+static int32_t test_restart_handle_packet(provizio_radar_point_cloud_api_context *api_context,
+                                          const uint32_t frame_index, const uint64_t timestamp,
+                                          const uint16_t total_points_in_frame, const uint16_t num_points_in_packet,
+                                          const uint32_t packet_number)
+{
+    provizio_radar_point_cloud_packet packet;
+    create_test_pointcloud_packet(&packet, frame_index, timestamp, provizio_test_restart_radar_position_id,
+                                  provizio_radar_range_medium, total_points_in_frame, num_points_in_packet);
+    provizio_set_protocol_field_float(&packet.radar_points[0].x_meters,
+                                      provizio_test_restart_marker_base + (float)packet_number);
+
+    return provizio_handle_radar_point_cloud_packet(api_context, &packet,
+                                                    provizio_radar_point_cloud_packet_size(&packet.header));
+}
+
+// Handles the first half of a 2-packets frame, i.e. as if the second packet got lost
+static int32_t test_restart_handle_half_frame(provizio_radar_point_cloud_api_context *api_context,
+                                              const uint32_t frame_index, const uint64_t timestamp,
+                                              const uint32_t packet_number)
+{
+    return test_restart_handle_packet(api_context, frame_index, timestamp, provizio_test_restart_total_points,
+                                      provizio_test_restart_points_in_packet, packet_number);
+}
+
+// Handles a complete single-packet frame
+static int32_t test_restart_handle_small_frame(provizio_radar_point_cloud_api_context *api_context,
+                                               const uint32_t frame_index, const uint64_t timestamp,
+                                               const uint32_t packet_number)
+{
+    return test_restart_handle_packet(api_context, frame_index, timestamp, provizio_test_restart_points_in_small_frame,
+                                      provizio_test_restart_points_in_small_frame, packet_number);
+}
+
+static void test_restart_assert_point_cloud(const provizio_radar_point_cloud *point_cloud, const uint32_t frame_index,
+                                            const uint64_t timestamp, const uint16_t num_points_expected,
+                                            const uint16_t num_points_received)
+{
+    TEST_ASSERT_EQUAL_UINT32(frame_index, point_cloud->frame_index);
+    TEST_ASSERT_EQUAL_UINT64(timestamp, point_cloud->timestamp);
+    TEST_ASSERT_EQUAL_UINT16(num_points_expected, point_cloud->num_points_expected);
+    TEST_ASSERT_EQUAL_UINT16(num_points_received, point_cloud->num_points_received);
+}
+
+static test_provizio_radar_point_cloud_callback_data *test_restart_init(
+    provizio_radar_point_cloud_api_context *api_context)
+{
+    test_provizio_radar_point_cloud_callback_data *callback_data =
+        (test_provizio_radar_point_cloud_callback_data *)malloc(sizeof(test_provizio_radar_point_cloud_callback_data));
+    TEST_ASSERT_NOT_EQUAL(NULL, callback_data);
+    memset(callback_data, 0, sizeof(test_provizio_radar_point_cloud_callback_data));
+    provizio_radar_point_cloud_api_context_init(&test_provizio_radar_point_cloud_callback, callback_data, api_context);
+
+    provizio_set_on_warning(&test_provizio_on_warning);
+    provizio_test_warning[0] = '\0';
+
+    return callback_data;
+}
+
+static void test_restart_finish(test_provizio_radar_point_cloud_callback_data *callback_data)
+{
+    provizio_set_on_warning(NULL);
+    free(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_two_incomplete(void)
+{
+    // A radar has been running for a while, and a packet of each of its last 2 frames got lost. Then it restarts its
+    // frame index (e.g. on switching range mode).
+    const uint32_t last_frames_before_restart[2] = {5000, 5001};
+    const uint32_t num_frames_after_restart = 50;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    uint32_t frame_number = 0;
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, last_frames_before_restart[i],
+                                                                  test_restart_timestamp(frame_number), frame_number));
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32(0, callback_data->called_times);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // The first frame after the restart: both incomplete point clouds get returned, older first, followed by it
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_small_frame(&api_context, 0, test_restart_timestamp(frame_number), frame_number));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32(3, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[2], last_frames_before_restart[0],
+                                    test_restart_timestamp(0), provizio_test_restart_total_points,
+                                    provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], last_frames_before_restart[1],
+                                    test_restart_timestamp(1), provizio_test_restart_total_points,
+                                    provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], 0, test_restart_timestamp(frame_number),
+                                    provizio_test_restart_points_in_small_frame,
+                                    provizio_test_restart_points_in_small_frame);
+    ++frame_number;
+
+    // All the following frames get delivered as well, and the restart is not detected again
+    provizio_test_warning[0] = '\0';
+    for (uint32_t frame_index = 1; frame_index < num_frames_after_restart; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        test_restart_assert_point_cloud(
+            &callback_data->last_point_clouds[0], frame_index, test_restart_timestamp(frame_number),
+            provizio_test_restart_points_in_small_frame, provizio_test_restart_points_in_small_frame);
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32(2 + (int32_t)num_frames_after_restart, callback_data->called_times);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_one_incomplete(void)
+{
+    // A radar runs for a few frames, the last of them incomplete, then restarts its frame index. Post-restart frames
+    // must neither be skipped, nor be merged into the incomplete point cloud of the same frame_index.
+    const uint32_t incomplete_frame_index = 7;
+    const uint32_t num_frames_after_restart = 10;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    uint32_t frame_number = 0;
+    for (uint32_t frame_index = 0; frame_index < incomplete_frame_index; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        ++frame_number;
+    }
+    const uint64_t incomplete_frame_timestamp = test_restart_timestamp(frame_number);
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, incomplete_frame_index,
+                                                              incomplete_frame_timestamp, frame_number));
+    ++frame_number;
+    TEST_ASSERT_EQUAL_INT32((int32_t)incomplete_frame_index, callback_data->called_times);
+
+    // The first frame after the restart: the incomplete point cloud gets returned first
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_small_frame(&api_context, 0, test_restart_timestamp(frame_number), frame_number));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32((int32_t)incomplete_frame_index + 2, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], incomplete_frame_index,
+                                    incomplete_frame_timestamp, provizio_test_restart_total_points,
+                                    provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], 0, test_restart_timestamp(frame_number),
+                                    provizio_test_restart_points_in_small_frame,
+                                    provizio_test_restart_points_in_small_frame);
+    ++frame_number;
+
+    // All the following frames, including the one with the same frame_index as the incomplete one, are delivered
+    // complete and on their own
+    for (uint32_t frame_index = 1; frame_index < num_frames_after_restart; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        test_restart_assert_point_cloud(
+            &callback_data->last_point_clouds[0], frame_index, test_restart_timestamp(frame_number),
+            provizio_test_restart_points_in_small_frame, provizio_test_restart_points_in_small_frame);
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32((int32_t)(incomplete_frame_index + 1 + num_frames_after_restart),
+                            callback_data->called_times);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_after_few_frames(void)
+{
+    // A radar restarts its frame index after just a few frames, the last 2 of them incomplete, so the frame index
+    // drops by a few frames only (i.e. as could a late packet), but the timestamp tells it's a restart
+    const uint32_t incomplete_frame_indices[2] = {2, 3};
+    const uint32_t num_frames_after_restart = 6;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    uint32_t frame_number = 0;
+    for (uint32_t frame_index = 0; frame_index < incomplete_frame_indices[0]; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        ++frame_number;
+    }
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, incomplete_frame_indices[i],
+                                                                  test_restart_timestamp(frame_number), frame_number));
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32((int32_t)incomplete_frame_indices[0], callback_data->called_times);
+
+    for (uint32_t frame_index = 0; frame_index < num_frames_after_restart; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        test_restart_assert_point_cloud(
+            &callback_data->last_point_clouds[0], frame_index, test_restart_timestamp(frame_number),
+            provizio_test_restart_points_in_small_frame, provizio_test_restart_points_in_small_frame);
+        if (frame_index == 0)
+        {
+            TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+            TEST_ASSERT_EQUAL_UINT32(incomplete_frame_indices[0], callback_data->last_point_clouds[2].frame_index);
+            TEST_ASSERT_EQUAL_UINT32(incomplete_frame_indices[1], callback_data->last_point_clouds[1].frame_index);
+            TEST_ASSERT_EQUAL_UINT16(provizio_test_restart_points_in_packet,
+                                     callback_data->last_point_clouds[1].num_points_received);
+            provizio_test_warning[0] = '\0';
+        }
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32((int32_t)(incomplete_frame_indices[0] + 2 + num_frames_after_restart),
+                            callback_data->called_times);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_late_packets_are_not_restart(void)
+{
+    // Packets of older frames arriving late (reordered) must keep being handled as before, i.e. not as a restart
+    const uint32_t frame_indices[4] = {9, 10, 11, 12};
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    // The first halves of frames 10 and 11
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[1], test_restart_timestamp(frame_indices[1]), 0));
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[2], test_restart_timestamp(frame_indices[2]), 1));
+
+    // The second half of frame 10 arrives late, and completes it
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[1], test_restart_timestamp(frame_indices[1]), 2));
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[1],
+                                    test_restart_timestamp(frame_indices[1]), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+
+    // The first half of frame 12, so both frames 11 and 12 are being received now
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[3], test_restart_timestamp(frame_indices[3]), 3));
+
+    // A very late packet of frame 9 is skipped, as there is no room for it, but doesn't affect frames 11 and 12
+    TEST_ASSERT_EQUAL_INT32(
+        PROVIZIO_E_SKIPPED,
+        test_restart_handle_half_frame(&api_context, frame_indices[0], test_restart_timestamp(frame_indices[0]), 4));
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+
+    // The second halves of frames 11 and 12
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[2], test_restart_timestamp(frame_indices[2]), 5));
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[3], test_restart_timestamp(frame_indices[3]), 6));
+    TEST_ASSERT_EQUAL_INT32(3, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], frame_indices[2],
+                                    test_restart_timestamp(frame_indices[2]), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[3],
+                                    test_restart_timestamp(frame_indices[3]), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_threshold(void)
+{
+    // A radar restarting its clock along with its frame index: timestamps after the restart are older, so only the
+    // frame index drop exceeding PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD tells it's a restart
+    const uint32_t incomplete_frame_indices[2] = {PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD + 36,
+                                                  PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD + 37};
+    const uint32_t not_a_restart_frame_index =
+        incomplete_frame_indices[1] - PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD;
+    const uint32_t restart_frame_index = not_a_restart_frame_index - 1;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, incomplete_frame_indices[i],
+                                                                  test_restart_timestamp(incomplete_frame_indices[i]),
+                                                                  (uint32_t)i));
+    }
+
+    // Not lower than the latest frame index by more than the threshold: may be a late packet, so it's skipped as such
+    TEST_ASSERT_EQUAL_INT32(PROVIZIO_E_SKIPPED,
+                            test_restart_handle_small_frame(&api_context, not_a_restart_frame_index, 0, 2));
+    TEST_ASSERT_EQUAL_INT32(0, callback_data->called_times);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // Lower by more than the threshold: a restart
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, restart_frame_index, 0, 3));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32(3, callback_data->called_times);
+    TEST_ASSERT_EQUAL_UINT32(incomplete_frame_indices[0], callback_data->last_point_clouds[2].frame_index);
+    TEST_ASSERT_EQUAL_UINT32(incomplete_frame_indices[1], callback_data->last_point_clouds[1].frame_index);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], restart_frame_index, 0,
+                                    provizio_test_restart_points_in_small_frame,
+                                    provizio_test_restart_points_in_small_frame);
+
+    // The following frames are delivered as usual
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, restart_frame_index + 1, 1, 4));
+    TEST_ASSERT_EQUAL_INT32(4, callback_data->called_times);
+    TEST_ASSERT_EQUAL_UINT32(restart_frame_index + 1, callback_data->last_point_clouds[0].frame_index);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_same_frame_index(void)
+{
+    // A radar restarts its frame index while its very first frame, incomplete, is still being received. The first frame
+    // after the restart has the same frame_index, but it's another frame, as its timestamp tells, so it must not be
+    // merged into the incomplete point cloud
+    const uint32_t frame_index = 0;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_index, test_restart_timestamp(0), 0));
+    TEST_ASSERT_EQUAL_INT32(0, callback_data->called_times);
+
+    // The first frame after the restart: the incomplete point cloud gets returned first
+    TEST_ASSERT_EQUAL_INT32(0,
+                            test_restart_handle_small_frame(&api_context, frame_index, test_restart_timestamp(1), 1));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32(2, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], frame_index, test_restart_timestamp(0),
+                                    provizio_test_restart_total_points, provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_index, test_restart_timestamp(1),
+                                    provizio_test_restart_points_in_small_frame,
+                                    provizio_test_restart_points_in_small_frame);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_clock_reset_few_frames(void)
+{
+    // A radar restarting its clock along with its frame index after just a few frames, i.e. with neither the timestamp
+    // nor the frame index drop telling it's a restart. Until the frame index after the restart reaches the one of a
+    // point cloud still being received, its frames can't be told apart from late packets, and get skipped as such.
+    // Then, as its timestamp differs, it's recognized as another frame, i.e. a restart, rather than merged into it.
+    const uint32_t incomplete_frame_indices[2] = {5, 6};
+    const uint64_t clock_reset_timestamp = 1000000000ULL; // 1s since the Unix Epoch
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, incomplete_frame_indices[i],
+                                                                  test_restart_timestamp(incomplete_frame_indices[i]),
+                                                                  (uint32_t)i));
+    }
+
+    uint32_t frame_index = 0;
+    for (; frame_index < incomplete_frame_indices[0]; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(
+            PROVIZIO_E_SKIPPED,
+            test_restart_handle_small_frame(
+                &api_context, frame_index,
+                clock_reset_timestamp + ((uint64_t)frame_index * provizio_test_restart_frame_period), 2 + frame_index));
+    }
+    TEST_ASSERT_EQUAL_INT32(0, callback_data->called_times);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    // Both incomplete point clouds get returned, older first, followed by the new frame with the same frame_index
+    const uint64_t timestamp = clock_reset_timestamp + ((uint64_t)frame_index * provizio_test_restart_frame_period);
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index, timestamp, 2 + frame_index));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32(3, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[2], incomplete_frame_indices[0],
+                                    test_restart_timestamp(incomplete_frame_indices[0]),
+                                    provizio_test_restart_total_points, provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], incomplete_frame_indices[1],
+                                    test_restart_timestamp(incomplete_frame_indices[1]),
+                                    provizio_test_restart_total_points, provizio_test_restart_points_in_packet);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_index, timestamp,
+                                    provizio_test_restart_points_in_small_frame,
+                                    provizio_test_restart_points_in_small_frame);
+
+    // The following frames are delivered as usual, including the one with the same frame_index as the other
+    // incomplete point cloud
+    ++frame_index;
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                               timestamp + provizio_test_restart_frame_period,
+                                                               2 + frame_index));
+    TEST_ASSERT_EQUAL_INT32(4, callback_data->called_times);
+    test_restart_assert_point_cloud(
+        &callback_data->last_point_clouds[0], frame_index, timestamp + provizio_test_restart_frame_period,
+        provizio_test_restart_points_in_small_frame, provizio_test_restart_points_in_small_frame);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_late_packets_with_placeholder_timestamps_are_not_restart(void)
+{
+    // A radar not filling timestamps in (i.e. all of them are 0): late packets of older frames still must not be taken
+    // for a restart
+    const uint32_t frame_indices[2] = {10, 11};
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_indices[0], 0, 0));
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_indices[1], 0, 1));
+
+    // The second half of frame 10 arrives late, and completes it
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_indices[0], 0, 2));
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[0], 0,
+                                    provizio_test_restart_total_points, provizio_test_restart_total_points);
+
+    // So does the second half of frame 11
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_indices[1], 0, 3));
+    TEST_ASSERT_EQUAL_INT32(2, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[1], 0,
+                                    provizio_test_restart_total_points, provizio_test_restart_total_points);
+
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_late_packet_between_frames_is_not_restart(void)
+{
+    // A late packet of a frame between the 2 being received is timestamped later than the older of them, but it's not
+    // a restart, as it's still older than the newer of them
+    const uint32_t frame_indices[3] = {9, 10, 12};
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[0], test_restart_timestamp(frame_indices[0]), 0));
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[2], test_restart_timestamp(frame_indices[2]), 1));
+
+    // The late packet of frame 10 evicts the older incomplete point cloud, as usual
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[1], test_restart_timestamp(frame_indices[1]), 2));
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[0],
+                                    test_restart_timestamp(frame_indices[0]), provizio_test_restart_total_points,
+                                    provizio_test_restart_points_in_packet);
+
+    // Frames 10 and 12 get completed as usual
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[1], test_restart_timestamp(frame_indices[1]), 3));
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, frame_indices[2], test_restart_timestamp(frame_indices[2]), 4));
+    TEST_ASSERT_EQUAL_INT32(3, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[1], frame_indices[1],
+                                    test_restart_timestamp(frame_indices[1]), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], frame_indices[2],
+                                    test_restart_timestamp(frame_indices[2]), provizio_test_restart_total_points,
+                                    provizio_test_restart_total_points);
+
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_index_restart_after_empty_frame(void)
+{
+    // An empty frame (with no points) leaves no point cloud being received, so it must not make the packets following
+    // a restart look like another restart
+    const uint32_t incomplete_frame_index = 19;
+    const uint32_t empty_frame_index = 20;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    TEST_ASSERT_EQUAL_INT32(
+        0, test_restart_handle_half_frame(&api_context, incomplete_frame_index, test_restart_timestamp(0), 0));
+    TEST_ASSERT_EQUAL_INT32(PROVIZIO_E_SKIPPED, test_restart_handle_packet(&api_context, empty_frame_index,
+                                                                           test_restart_timestamp(1), 0, 0, 1));
+    TEST_ASSERT_EQUAL_INT32(0, callback_data->called_times);
+
+    // The first half of the first frame after the restart: the incomplete point cloud gets returned
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, 0, test_restart_timestamp(2), 2));
+    TEST_ASSERT_EQUAL_STRING(provizio_test_restart_warning, provizio_test_warning);
+    TEST_ASSERT_EQUAL_INT32(1, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], incomplete_frame_index,
+                                    test_restart_timestamp(0), provizio_test_restart_total_points,
+                                    provizio_test_restart_points_in_packet);
+    provizio_test_warning[0] = '\0';
+
+    // Its second half completes it
+    TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, 0, test_restart_timestamp(2), 3));
+    TEST_ASSERT_EQUAL_INT32(2, callback_data->called_times);
+    test_restart_assert_point_cloud(&callback_data->last_point_clouds[0], 0, test_restart_timestamp(2),
+                                    provizio_test_restart_total_points, provizio_test_restart_total_points);
+    TEST_ASSERT_EQUAL_STRING("", provizio_test_warning);
+
+    test_restart_finish(callback_data);
+}
+
+static void test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow_two_incomplete(void)
+{
+    // Frame indices overflow is still handled by resetting the API state, i.e. dropping incomplete point clouds
+    const uint32_t frame_indices_before_overflow[2] = {0xfffffffeU, 0xffffffffU};
+    const uint32_t num_frames_after_overflow = 4;
+
+    provizio_radar_point_cloud_api_context api_context;
+    test_provizio_radar_point_cloud_callback_data *callback_data = test_restart_init(&api_context);
+
+    uint32_t frame_number = 0;
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_half_frame(&api_context, frame_indices_before_overflow[i],
+                                                                  test_restart_timestamp(frame_number), frame_number));
+        ++frame_number;
+    }
+
+    for (uint32_t frame_index = 0; frame_index < num_frames_after_overflow; ++frame_index)
+    {
+        TEST_ASSERT_EQUAL_INT32(0, test_restart_handle_small_frame(&api_context, frame_index,
+                                                                   test_restart_timestamp(frame_number), frame_number));
+        test_restart_assert_point_cloud(
+            &callback_data->last_point_clouds[0], frame_index, test_restart_timestamp(frame_number),
+            provizio_test_restart_points_in_small_frame, provizio_test_restart_points_in_small_frame);
+        if (frame_index == 0)
+        {
+            TEST_ASSERT_EQUAL_STRING(
+                "provizio_get_point_cloud_being_received: frame indices overflow detected - resetting API state",
+                provizio_test_warning);
+        }
+        ++frame_number;
+    }
+    TEST_ASSERT_EQUAL_INT32((int32_t)num_frames_after_overflow, callback_data->called_times);
+
+    test_restart_finish(callback_data);
+}
+
 int provizio_run_test_radar_point_cloud(void)
 {
     memset(provizio_test_warning, 0, sizeof(provizio_test_warning));
@@ -702,6 +1264,17 @@ int provizio_run_test_radar_point_cloud(void)
     RUN_TEST(test_provizio_handle_possible_radars_point_cloud_packet_ground_velocity);
     RUN_TEST(test_provizio_handle_possible_radars_point_cloud_packet_v1);
     RUN_TEST(test_provizio_check_radar_point_cloud_packet_v1);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_two_incomplete);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_one_incomplete);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_after_few_frames);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_late_packets_are_not_restart);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_threshold);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_same_frame_index);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_clock_reset_few_frames);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_late_packets_with_placeholder_timestamps_are_not_restart);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_late_packet_between_frames_is_not_restart);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_index_restart_after_empty_frame);
+    RUN_TEST(test_provizio_handle_radar_point_cloud_packet_frame_indices_overflow_two_incomplete);
 
     return UNITY_END();
 }

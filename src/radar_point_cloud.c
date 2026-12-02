@@ -59,6 +59,40 @@ void provizio_return_point_cloud(provizio_radar_point_cloud_api_context *context
     memset(point_cloud, 0, sizeof(provizio_radar_point_cloud));
 }
 
+static int provizio_is_point_cloud_frame_index_restart(const provizio_radar_point_cloud_api_context *context,
+                                                       const uint32_t frame_index, const uint64_t timestamp)
+{
+    // Expected to be called for frame_index <= context->impl.latest_frame only, i.e. for either a late (reordered)
+    // packet of an older or the latest frame, or the first packet seen after the radar restarted its frame index.
+    assert(frame_index <= context->impl.latest_frame);
+
+    // Packets can't be reordered across that many frames (they would be of no use anyway, as such old frames have
+    // already been returned). This also covers radars restarting their clock along with the frame index, as long as
+    // it drops by more than the threshold.
+    int restart =
+        (context->impl.latest_frame - frame_index > PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD) ? 1 : 0;
+
+    // Both frame indices and timestamps grow, so a late packet of an older frame can't be timestamped later than a
+    // newer frame being received. If it is, the frame index has restarted, however few frames ago it happened.
+    // Besides, all packets of a frame carry the same timestamp (of the frame capture), so a packet timestamped
+    // differently from a frame being received with the same frame index belongs to another frame, i.e. one that
+    // reuses the frame index after a restart (also when the radar's clock was reset with it). Merging them would mix
+    // up two frames.
+#pragma unroll
+    for (size_t i = 0; i < PROVIZIO__RADAR_POINT_CLOUD_API_CONTEXT_IMPL_POINT_CLOUDS_BEING_RECEIVED_COUNT; ++i)
+    {
+        const provizio_radar_point_cloud *point_cloud = &context->impl.point_clouds_being_received[i];
+        if (point_cloud->num_points_expected > 0 &&
+            ((point_cloud->frame_index > frame_index && point_cloud->timestamp < timestamp) ||
+             (point_cloud->frame_index == frame_index && point_cloud->timestamp != timestamp)))
+        {
+            restart = 1;
+        }
+    }
+
+    return restart;
+}
+
 provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     provizio_radar_point_cloud_api_context *context, provizio_radar_point_cloud_packet_header *packet_header)
 {
@@ -71,6 +105,7 @@ provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     const uint32_t frame_index = provizio_get_protocol_field_uint32_t(&packet_header->frame_index);
     const uint16_t total_points_in_frame = provizio_get_protocol_field_uint16_t(&packet_header->total_points_in_frame);
     const uint16_t radar_range = provizio_get_protocol_field_uint16_t(&packet_header->radar_range);
+    const uint64_t timestamp = provizio_get_protocol_field_uint64_t(&packet_header->timestamp);
 
     if (frame_index < small_frame_index_cap && context->impl.latest_frame > large_frame_index_threshold)
     {
@@ -88,6 +123,32 @@ provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     else if (context->radar_position_id != radar_position_id)
     {
         return NULL;
+    }
+
+    if (frame_index <= context->impl.latest_frame &&
+        provizio_is_point_cloud_frame_index_restart(context, frame_index, timestamp))
+    {
+        // Some radars restart their frame index (from 0) whenever they start or switch range mode. Point clouds still
+        // being received from before the restart will never be completed, and otherwise they'd keep occupying the
+        // slots, as only older frames can be evicted (i.e. all the following frames would be skipped until frame
+        // indices catch up), or get later frames with the same frame_index merged into them. So, let's return them
+        // now as incomplete, the same way obsolete incomplete point clouds are returned when evicted by newer ones,
+        // rather than dropping them: the data they hold is valid, and they precede all frames following the restart.
+        provizio_warning("provizio_get_point_cloud_being_received: frame index restart detected - returning any "
+                         "incomplete point clouds received before it");
+
+#pragma unroll
+        for (size_t i = 0; i < PROVIZIO__RADAR_POINT_CLOUD_API_CONTEXT_IMPL_POINT_CLOUDS_BEING_RECEIVED_COUNT; ++i)
+        {
+            point_cloud = &context->impl.point_clouds_being_received[i];
+            if (point_cloud->num_points_expected > 0)
+            {
+                // Also returns all older incomplete point clouds first, so the frame_index order is kept
+                provizio_return_point_cloud(context, point_cloud);
+            }
+        }
+
+        context->impl.latest_frame = frame_index;
     }
 
     if (context->impl.latest_frame < frame_index)
@@ -155,7 +216,7 @@ provizio_radar_point_cloud *provizio_get_point_cloud_being_received(
     {
         // Initialize the point cloud
         result->frame_index = frame_index;
-        result->timestamp = provizio_get_protocol_field_uint64_t(&packet_header->timestamp);
+        result->timestamp = timestamp;
         result->radar_position_id = radar_position_id;
         result->num_points_expected = total_points_in_frame;
         result->radar_range = radar_range;
