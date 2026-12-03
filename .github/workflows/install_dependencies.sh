@@ -26,11 +26,17 @@ CC=${CC:-"gcc"}
 if [[ "${OSTYPE}" == "darwin"* ]]; then
   # macOS
 
+  # Homebrew's LLVM major is pinned, so that clang-tidy and clang-format don't change under the code with every new
+  # LLVM release: keep it at the major the ubuntu-latest static analysis builds use. Homebrew's llvm is keg-only though,
+  # so it provides those tools only (linked below), while the builds compile with Apple's /usr/bin/clang (also behind
+  # /usr/bin/gcc) either way.
+  LLVM_FORMULA="llvm@21"
+
   # Install GCC/clang
   if [[ "${CC}" == "gcc" ]]; then
     brew install gcc
   else
-    brew install llvm
+    brew install "${LLVM_FORMULA}"
   fi
 
   # Install CMake
@@ -39,15 +45,15 @@ if [[ "${OSTYPE}" == "darwin"* ]]; then
   if [[ "${STATIC_ANALYSIS}" != "OFF" ]]; then
     if [[ "${CC}" == "gcc" ]]; then
       # Despite building with GCC, llvm tools are required
-      brew install llvm
+      brew install "${LLVM_FORMULA}"
     fi
 
     # Install cppcheck
     brew install cppcheck
 
     # Install clang-format and clang-tidy
-    ln -s "$(brew --prefix llvm)/bin/clang-format" "/usr/local/bin/clang-format"
-    ln -s "$(brew --prefix llvm)/bin/clang-tidy" "/usr/local/bin/clang-tidy"
+    ln -s "$(brew --prefix "${LLVM_FORMULA}")/bin/clang-format" "/usr/local/bin/clang-format"
+    ln -s "$(brew --prefix "${LLVM_FORMULA}")/bin/clang-tidy" "/usr/local/bin/clang-tidy"
   fi
 else
   # Linux (Ubuntu 18+ assumed)

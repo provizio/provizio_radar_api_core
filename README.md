@@ -352,8 +352,13 @@ When the API is used in live UDP mode, [initialization](#initialization) is foll
 The Radar API supports missing and reordered packets, as seen with UDP. As a result be aware that the point clouds
 callback may sometimes receive incomplete point clouds.
 The callback is guaranteed to be called with ever increasing values of `frame_index` (i.e. it never receives an older
-point cloud after a newer one). The only potential case when `frame_index` can drop is resetting on exceeding
-`4294967295` (i.e. over 4 billion) frames. But even then `timestamp` values can only grow.
+point cloud after a newer one). The only potential cases when `frame_index` can drop are resetting on exceeding
+`4294967295` (i.e. over 4 billion) frames, and radars restarting their frame index (e.g. some radars restart it from 0
+whenever they start or switch range mode). In the latter case, any point clouds still incomplete at the moment of the
+restart are returned (as incomplete) before any point cloud following it. But even then `timestamp` values can only
+grow, unless the radar's clock gets reset as well. How a restart is told apart from late (reordered) packets, and the
+limits of that, are described along with `PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD` in
+[common.h](include/provizio/radar_api/common.h).
 
 ```C
 void your_radar_point_cloud_callback(const provizio_radar_point_cloud *point_cloud,
@@ -624,8 +629,9 @@ radar_fix.position.up_meters = float_up_meters;
 
 Radar entities are higher-level objects (pedestrians, vehicles, etc.) derived from radar detections. Their handling
 closely mirrors point cloud reception: packets may be missing or reordered and entity frames can therefore be incomplete.
-Like point clouds, callbacks are invoked in monotonically increasing `frame_index` order and `timestamp` values never
-decrease.
+Like point clouds, callbacks are invoked in monotonically increasing `frame_index` order (except when the radar's frame
+index is reset or restarted, see [Receiving Point Clouds](#receiving-point-clouds)) and `timestamp` values never
+decrease (unless the radar's clock gets reset as well).
 
 ```C
 void your_radar_entities_callback(const provizio_radar_entities_frame *entities_frame,
@@ -716,6 +722,9 @@ errors otherwise) as their point cloud counterparts.
 #### Accumulating Point Clouds
 
 On receiving every `provizio_radar_point_cloud` accumulate it in your `provizio_accumulated_radar_point_cloud`s buffer.
+Point clouds are to be accumulated in the order they're received in, i.e. of increasing `frame_index`, except when the
+radar's frame index overflows or restarts (see [Receiving Point Clouds](#receiving-point-clouds)), which resets the
+accumulation.
 
 ```C
 provizio_radar_point_cloud *point_cloud = received_point_cloud; // F.e. in your provizio_radar_point_cloud_callback

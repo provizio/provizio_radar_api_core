@@ -24,6 +24,20 @@
 #define PROVIZIO__RADAR_API_SET_RANGE_RESPONSE_PACKET_TYPE ((uint16_t)4)
 #define PROVIZIO__RADAR_API_ENTITIES_PACKET_TYPE ((uint16_t)5)
 
+// Some radars restart their frame index (from 0) whenever they start or switch range mode. A packet whose frame index
+// isn't above the latest one received is recognized as such a restart, rather than a late (reordered) packet, when
+// either its timestamp is later than the one of a newer frame still being received, or it differs from the one of a
+// frame with the same frame index still being received (all packets of a frame carry the same timestamp), or its frame
+// index is lower than the latest one by more than PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD frames. The latter
+// also covers radars whose clock is reset along with the frame index, as long as it drops by more than the threshold.
+// Otherwise, the frames following such a restart can't be told apart from late packets, and may get skipped until
+// their frame index reaches the one of a frame still being received. Conversely, a packet delayed by more than the
+// threshold, or across a restart, is taken for a restart, so frames being received get returned incomplete. Can be
+// overridden when building the library.
+#ifndef PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD
+#define PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD ((uint32_t)64)
+#endif // PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD
+
 // Use packed structs intended to be sent for binary compatibility across all CPUs
 #pragma pack(push, 1)
 

@@ -38,6 +38,39 @@ void provizio_return_entities_frame(provizio_radar_entities_api_context *context
     memset(frame, 0, sizeof(provizio_radar_entities_frame));
 }
 
+static int provizio_is_entities_frame_index_restart(const provizio_radar_entities_api_context *context,
+                                                    const uint32_t frame_index, const uint64_t timestamp)
+{
+    // Expected to be called for frame_index <= context->impl.latest_frame only, i.e. for either a late (reordered)
+    // packet of an older or the latest frame, or the first packet seen after the radar restarted its frame index.
+    assert(frame_index <= context->impl.latest_frame);
+
+    // Packets can't be reordered across that many frames (they would be of no use anyway, as such old frames have
+    // already been returned). This also covers radars restarting their clock along with the frame index, as long as
+    // it drops by more than the threshold.
+    int restart =
+        (context->impl.latest_frame - frame_index > PROVIZIO__RADAR_API_FRAME_INDEX_RESTART_THRESHOLD) ? 1 : 0;
+
+    // Both frame indices and timestamps grow, so a late packet of an older frame can't be timestamped later than a
+    // newer frame being received. If it is, the frame index has restarted, however few frames ago it happened.
+    // Besides, all packets of a frame carry the same timestamp (of the frame capture), so a packet timestamped
+    // differently from a frame being received with the same frame index belongs to another frame, i.e. one that
+    // reuses the frame index after a restart (also when the radar's clock was reset with it). Merging them would mix
+    // up two frames.
+#pragma unroll
+    for (size_t i = 0; i < PROVIZIO__RADAR_ENTITIES_API_CONTEXT_IMPL_FRAMES_BEING_RECEIVED_COUNT; ++i)
+    {
+        const provizio_radar_entities_frame *frame = &context->impl.entities_frames_being_received[i];
+        if (frame->num_entities_expected > 0 && ((frame->frame_index > frame_index && frame->timestamp < timestamp) ||
+                                                 (frame->frame_index == frame_index && frame->timestamp != timestamp)))
+        {
+            restart = 1;
+        }
+    }
+
+    return restart;
+}
+
 provizio_radar_entities_frame *provizio_get_entities_frame_being_received(
     provizio_radar_entities_api_context *context, provizio_radar_entities_packet_header *packet_header)
 {
@@ -51,13 +84,7 @@ provizio_radar_entities_frame *provizio_get_entities_frame_being_received(
     const uint16_t total_entities_in_frame =
         provizio_get_protocol_field_uint16_t(&packet_header->total_entities_in_frame);
     const uint16_t radar_range = provizio_get_protocol_field_uint16_t(&packet_header->radar_range);
-
-    if (frame_index < small_frame_index_cap && context->impl.latest_frame > large_frame_index_threshold)
-    {
-        provizio_warning("provizio_get_entities_frame_being_received: frame indices overflow detected - resetting API "
-                         "state");
-        provizio_radar_entities_api_context_init(context->callback, context->user_data, context);
-    }
+    const uint64_t timestamp = provizio_get_protocol_field_uint64_t(&packet_header->timestamp);
 
     if (context->radar_position_id == provizio_radar_position_unknown)
     {
@@ -66,6 +93,43 @@ provizio_radar_entities_frame *provizio_get_entities_frame_being_received(
     else if (context->radar_position_id != radar_position_id)
     {
         return NULL;
+    }
+
+    if (frame_index < small_frame_index_cap && context->impl.latest_frame > large_frame_index_threshold)
+    {
+        // Frame indices seem to have exceeded the 0xffffffff and have been reset, so the state of the API gets reset.
+        // It's only done for packets of the radar this context is assigned to (so packets of other radars, which are
+        // skipped, can't reset it), and the context stays assigned to it.
+        provizio_warning("provizio_get_entities_frame_being_received: frame indices overflow detected - resetting API "
+                         "state");
+        provizio_radar_entities_api_context_init(context->callback, context->user_data, context);
+        provizio_radar_entities_api_context_assign(context, radar_position_id);
+    }
+
+    if (frame_index <= context->impl.latest_frame &&
+        provizio_is_entities_frame_index_restart(context, frame_index, timestamp))
+    {
+        // Some radars restart their frame index (from 0) whenever they start or switch range mode. Frames still being
+        // received from before the restart will never be completed, and otherwise they'd keep occupying the slots, as
+        // only older frames can be evicted (i.e. all the following frames would be skipped until frame indices catch
+        // up), or get later frames with the same frame_index merged into them. So, let's return them now as
+        // incomplete, the same way obsolete incomplete frames are returned when evicted by newer ones, rather than
+        // dropping them: the data they hold is valid, and they precede all frames following the restart.
+        provizio_warning("provizio_get_entities_frame_being_received: frame index restart detected - returning any "
+                         "incomplete entities frames received before it");
+
+#pragma unroll
+        for (size_t i = 0; i < PROVIZIO__RADAR_ENTITIES_API_CONTEXT_IMPL_FRAMES_BEING_RECEIVED_COUNT; ++i)
+        {
+            frame = &context->impl.entities_frames_being_received[i];
+            if (frame->num_entities_expected > 0)
+            {
+                // Also returns all older incomplete frames first, so the frame_index order is kept
+                provizio_return_entities_frame(context, frame);
+            }
+        }
+
+        context->impl.latest_frame = frame_index;
     }
 
     if (context->impl.latest_frame < frame_index)
@@ -131,7 +195,7 @@ provizio_radar_entities_frame *provizio_get_entities_frame_being_received(
     if (result != NULL)
     {
         result->frame_index = frame_index;
-        result->timestamp = provizio_get_protocol_field_uint64_t(&packet_header->timestamp);
+        result->timestamp = timestamp;
         result->radar_position_id = radar_position_id;
         result->num_entities_expected = total_entities_in_frame;
         result->radar_range = radar_range;

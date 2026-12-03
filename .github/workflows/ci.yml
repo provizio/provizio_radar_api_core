@@ -16,8 +16,18 @@ jobs:
     name: Build provizio_radar_api_core with Static Code Analysis enabled
     runs-on: ${{matrix.runner}}
     strategy:
+      # Here and in every matrix below, one failing job mustn't cancel the rest: the combinations are independent, and
+      # fail-fast would hide whatever else is broken behind a single unrelated failure.
+      fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-22.04, macos-latest, linux_arm]
+        # The repository is public, and a pull_request run from a fork executes the fork's own scripts. On the
+        # self-hosted jetson-20.04 runner they'd run under sudo, on a host later trusted runs reuse, so a PR whose
+        # head isn't this repository gets the GitHub-hosted runners only. head.repo.full_name is compared rather
+        # than head.repo.fork being read, as the latter is null when the fork has since been deleted. This is no
+        # security boundary though: a pull_request run uses the PR's own copy of this workflow, which a fork can change
+        # to target any runner. That's up to fork PR runs requiring approval (never to be given to one changing
+        # .github/ unreviewed) and to the runner group's settings.
+        runner: ${{fromJSON(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest", "ubuntu-22.04", "macos-latest"]' || '["ubuntu-latest", "ubuntu-22.04", "macos-latest", "jetson-20.04"]')}}
         build_type: [Debug, Release]
         cc: [gcc, clang]
     env:
@@ -32,6 +42,7 @@ jobs:
     name: Build provizio_radar_api_core with Static Code Analysis enabled
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
         runner: [windows-latest]
         build_type: [Debug, Release]
@@ -45,8 +56,10 @@ jobs:
     name: Test provizio_radar_api_core with ASan+LSan+UBsan enabled
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-22.04, macos-latest, linux_arm]
+        # Forks are kept off the self-hosted runner, as in build-nix
+        runner: ${{fromJSON(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest", "ubuntu-22.04", "macos-latest"]' || '["ubuntu-latest", "ubuntu-22.04", "macos-latest", "jetson-20.04"]')}}
         build_type: [Debug, Release]
         cc: [gcc, clang]
         avoid_packets_duplication: [ON, OFF]
@@ -64,6 +77,7 @@ jobs:
     name: Test provizio_radar_api_core with TSan enabled
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
         # Disabled in Ubuntu 20 and 18 due to a known bug in them: https://bugs.launchpad.net/ubuntu/+source/gcc-9/+bug/2029910
         runner: [ubuntu-latest, macos-latest]
@@ -84,6 +98,7 @@ jobs:
     name: Test provizio_radar_api_core with MSan enabled
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-22.04]
         build_type: [Debug, Release]
@@ -103,6 +118,7 @@ jobs:
     name: Test provizio_radar_api_core
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
         runner: [windows-latest]
         build_type: [Debug, Release]
@@ -119,6 +135,7 @@ jobs:
     name: Code coverage checks on provizio_radar_api_core
     runs-on: ${{matrix.runner}}
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-latest]
         build_type: [Debug]
