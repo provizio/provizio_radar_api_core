@@ -33,7 +33,7 @@ The official C library providing API for communicating with Provizio radars.
 - Written in C (supports C99+, can also be used in C++ and other client languages)​
 - Supports Linux, macOS, Windows; x64/x86/ARM
 - Built with CMake 3.10+
-- No external dependencies (unit tests that can be disabled have open-source dependencies under compatible licenses, automatically resolved during build from Provizio forks when enabled)​
+- No external dependencies at runtime (the build automatically downloads the open-source linmath.h header from a Provizio fork; unit tests that can be disabled have open-source dependencies under compatible licenses, automatically resolved during build from Provizio forks when enabled)​
 - No dynamic allocations internally, uses client-preallocated objects (can use stack, heap, custom allocation)​
 - No threads created internally but supports single-threaded and multi-threaded use​
 - Provides built-in UDP interfacing, but also allows for integrating any custom transport or replays​
@@ -1203,6 +1203,8 @@ buffer with up to `PROVIZIO__MAX_RADAR_ENTITIES_PER_FRAME` padded entries) befor
 Setting radar ranges is done via sending UDP packets to an appropriate port of a radar (or all radars in the local
 network), default UDP port number: 7770. The radar sends back an acknowledgement packet immediately and later a response
 packet when the operation is complete successfully or not.
+
+Requesting the current radar range (`provizio_request_current_range`) is sent to the same port as a set range packet with `radar_range` = `provizio_radar_range_unknown`.
 
 ***Note***: In case current_radar_range == requested_radar_range or error_code != 0 in acknowledgement the response is
 **not** sent as in either of the cases the radar range is not updated.
